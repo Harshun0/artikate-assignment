@@ -1,0 +1,84 @@
+# docker-compose.yml
+# WHY Postgres instead of SQLite here:
+# We use Postgres to demonstrate real index behaviour and to match production.
+# SQLite doesn't support concurrent writes, so Celery workers would fight over
+# the DB file. Postgres also gives us EXPLAIN ANALYZE output that actually
+# shows index scans vs seq scans — which is the whole point of Section 1.
+# SQLite's EXPLAIN is far less informative.
+# See DESIGN.md for the full argument.
+
+version: "3.9"
+
+services:
+  db:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: artikate_dev
+      POSTGRES_USER: artikate
+      POSTGRES_PASSWORD: artikate_secret
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U artikate -d artikate_dev"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  web:
+    build: .
+    command: >
+      sh -c "python manage.py migrate &&
+             python manage.py seed_orders &&
+             python manage.py runserver 0.0.0.0:8000"
+    volumes:
+      - .:/app
+    ports:
+      - "8000:8000"
+    env_file: .env
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  celery_worker:
+    build: .
+    # acks_late means the message stays on the broker queue until the task
+    # *finishes* (not just starts). Combined with task_reject_on_worker_lost,
+    # a SIGKILL'd worker will nack the message so another worker re-runs it.
+    # See DESIGN.md §4 for the full at-least-once delivery explanation.
+    command: celery -A artikate_assessment worker -l info --concurrency 2
+    volumes:
+      - .:/app
+    env_file: .env
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  flower:
+    build: .
+    command: celery -A artikate_assessment flower --port=5555
+    ports:
+      - "5555:5555"
+    env_file: .env
+    depends_on:
+      - redis
+
+volumes:
+  postgres_data:
